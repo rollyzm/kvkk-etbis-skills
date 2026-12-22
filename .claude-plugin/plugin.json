@@ -1,0 +1,20 @@
+{
+  "name": "kvkk-etbis-tarama",
+  "version": "1.0.0",
+  "description": "Uygulama kodunu ve canlı siteyi KVKK, 6563, 6502 ve 5651 açısından tarar; eksikleri dosya:satır kanıtıyla raporlar.",
+  "author": {
+    "name": "OKUTECH",
+    "url": "https://okutech.com.tr"
+  },
+  "license": "MIT",
+  "keywords": [
+    "kvkk",
+    "uyum",
+    "türkiye",
+    "compliance",
+    "privacy",
+    "iys",
+    "e-ticaret"
+  ],
+  "homepage": "https://github.com/rollyzm/kvkk-etbis-tarama"
+}

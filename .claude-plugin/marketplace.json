@@ -1,0 +1,14 @@
+{
+  "name": "okutech",
+  "description": "Türkiye mevzuatı için uyum araçları",
+  "owner": {
+    "name": "OKUTECH"
+  },
+  "plugins": [
+    {
+      "name": "kvkk-etbis-tarama",
+      "source": "./",
+      "description": "Türkiye mevzuatı için kod ve site uyum taraması"
+    }
+  ]
+}
