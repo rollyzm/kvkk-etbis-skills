@@ -1,4 +1,4 @@
-# kvkk-etbis-tarama
+# kvkk-etbis-skills
 
 Uygulamanızın kodunu ve canlı sitesini Türkiye mevzuatına göre tarayan Claude skill'i. Eksikleri dosya ve satır numarasıyla gösterir, nasıl düzeltileceğini yazar.
 
@@ -11,13 +11,13 @@ Uygulamanızın kodunu ve canlı sitesini Türkiye mevzuatına göre tarayan Cla
 [GitHub CLI](https://cli.github.com/) ile skill olarak:
 
 ```
-gh skill install rollyzm/kvkk-etbis-tarama kvkk-etbis-tarama --agent claude-code --scope user
+gh skill install rollyzm/kvkk-etbis-skills kvkk-etbis-tarama --agent claude-code --scope user
 ```
 
 Ya da Claude Code içinde eklenti olarak:
 
 ```
-/plugin marketplace add rollyzm/kvkk-etbis-tarama
+/plugin marketplace add rollyzm/kvkk-etbis-skills
 /plugin install kvkk-etbis-tarama@okutech
 ```
 
