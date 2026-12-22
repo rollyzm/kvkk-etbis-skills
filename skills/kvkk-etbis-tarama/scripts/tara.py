@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Türkiye uyum taraması: kodda ve canlı sitede kanıt toplar. Salt okunur, bağımlılıksız (Python 3.9+).
 
-  python tara.py PROJE_YOLU [--url https://site.com] [--json rapor.json] [--hata-kodu]
+  python tara.py PROJE_YOLU [--url https://site.com] [--haric KLASOR] [--json rapor.json] [--hata-kodu]
   python tara.py --url https://site.com
 
 Çıktı bir hüküm değil, dosya:satır kanıtlı aday listesidir. Değerler maskelenir.
 """
 import argparse, bisect, json, os, re, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor
+from fnmatch import fnmatch
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -51,7 +52,8 @@ SIG = {
  "sifre_cihazda": r"(?:setstring|setitem|putstring|userdefaults[^\n]{0,60}\bset)\s*\(\s*[\"']?[^,\n]{0,40}" + P,
  "sir_kodda": r"\bsk_live_\w{8,}|\brk_live_\w{8,}|\bakia[0-9a-z]{16}\b|\bsg\.[\w-]{16,}\.[\w-]{16,}|[\"']re_(?=[a-z_]*\d)[a-z0-9]{8,}_[a-z0-9]{12,}[\"']|\bgh[pousr]_\w{30,}|\bxox[abpr]-[\w-]{10,}|\bsk-(?:ant|proj)-[\w-]{16,}|-----begin (?:rsa |ec |openssh )?private key-----(?:\\+[rn]|\s)*[a-z0-9+/]{20,}",
  # 2 kvkk
- "veri_formu": r"type=[\"'](?:email|tel)[\"']|<(?:input|textarea|select|x-[\w.-]+|field|form\w*)\b[^>]{0,400}?\b(?:name|id|formcontrolname|v-model|wire:model|ng-model)=[\"'{][\w.\[\]]{0,40}" + ALAN + r"|asp-for=[\"'][\w.]{0,40}" + ALAN + r"|\b(?:email_field|telephone_field|phone_field)\b|text_field\s*\(?\s*:\s*" + ALAN + r"|navigator\.geolocation|geolocator\.|keyboardtype\s*[:=]\s*[{\"']*(?:textinputtype\.)?(?:email|phone)|(?:labeltext|hinttext|placeholder)\s*[:=]\s*[{\"']+[^\"'\n]{0,30}(?:e-?posta|e-?mail|telefon|phone)|textfield\(\s*\"[^\"\n]{0,30}(?:e-?posta|e-?mail|telefon|phone)",
+ "veri_formu": r"type=[\"'](?:email|tel)[\"']|<(?:input|textarea|select|x-[\w.-]+|field|form\w*)\b[^>]{0,400}?\b(?:name|id|formcontrolname|v-model[\w.]*|wire:model[\w.]*|ng-model)=[\"'{][\w.\[\]]{0,40}" + ALAN + r"|asp-for=[\"'][\w.]{0,40}" + ALAN + r"|\b(?:email_field|telephone_field|phone_field)\b|text_field\s*\(?\s*:\s*" + ALAN + r"|navigator\.geolocation|geolocator\.|keyboardtype\s*[:=]\s*[{\"']*(?:textinputtype\.)?(?:email|phone)|(?:labeltext|hinttext|placeholder)\s*[:=]\s*[{\"']+[^\"'\n]{0,30}(?:e-?posta|e-?mail|telefon|phone)|textfield\(\s*\"[^\"\n]{0,30}(?:e-?posta|e-?mail|telefon|phone)",
+ "veri_formu_dinamik": r"<(?:input|textarea|select)\b[^>]{0,400}?wire:model[\w.]*=[\"']\{\{",
  "veri_model": r"\b\w{0,20}" + ALAN + r"\w{0,12}[\"']?\s*(?:\?\s*)?(?:" + TIP + r"\b|:\s*(?:" + TIP + r"|\{\s*type)|=\s*(?:models|db|serializers|forms|sa)\.|=\s*(?:column|mapped_column|field)\()|\b(?:" + TIP + r"|t\.\w+|add_column)\b\??\s*\(?[^\n(){}]{0,30}[\"':\s]" + ALAN + r"\b",
  "ozel_nitelikli": r"\b(?:tckn|tc_?kimlik\w*|kan_?grubu|saglik_?(?:bilgi|verisi|durumu)\w*|hastalik\w*|parmak_?izi|biyometrik\w*|adli_?sicil|religion|blood_?type|yuz_?tanima|sendika_?uyel\w*)\b",
  "aydinlatma": r"aydinlatma[\s_-]*(?:metni|yukumlulugu)|kvkk[\s_/-]*(?:aydinlatma|metni)|/(?:kvkk|aydinlatma)[\w-]{0,40}/?[\"'`]|kisisel\s+veri\w*\s+(?:korunmasi|islenmesi)[^\n]{0,60}(?:bilgilendirme|metni|hakkinda)|/kisisel-veri[\w-]*",
@@ -59,9 +61,10 @@ SIG = {
  "metin_linki": r"/(?:privacy|gizlilik|kvkk|aydinlatma|kisisel-veri)|\b(?:kvkk|privacy|aydinlatma)_?(?:url|link|path|route|page)\b",
  "riza_onisaretli": r"<input\b(?=[^>]{0,500}type=[\"']checkbox)(?=[^>]{0,500}(?:kvkk|riza|consent|izin|marketing|bulten|kampanya))[^>%?]{0,500}\s(?:default)?checked(?=[\s/>]|=[\"'](?:checked|true)?[\"']|=\{true\})",
  "izleyici": r"googletagmanager\.com|google-analytics\.com|\bgtag\(|\bfbq\(|connect\.facebook\.net|clarity\.ms|static\.hotjar|analytics\.tiktok|mc\.yandex|<googleanalytics|<googletagmanager|react-ga4?\b|posthog|mixpanel|@segment/|@amplitude|amplitude[_-](?:js|flutter)|amplitude\.(?:init|track|getinstance)|firebase_analytics|firebase/analytics|appsflyer|adjust_sdk|facebook_app_events",
+ "izleyici_cerezsiz": r"cloudflareinsights\.com",
  "cerez_onayi": r"cookie[\s_-]*(?:consent|banner|onay|izin|bar|notice|modal|popup|preferences|settings)|cerez\w{0,6}[^\n]{0,80}(?:kabul|reddet)|has_?consent|consent_?(?:given|manager)|cerez[\s_-]*(?:onay|izin|banner|tercih|politika)|cookiebot|onetrust|gtag\([\"']consent[\"']|klaro|requesttrackingauthorization|app_tracking_transparency",
- "hesap_silme": r"(?:delete|remove|destroy|close)[\s_-]?(?:my[\s_-]?)?(?:account|user)|account[\s_-]?delet\w*|hesa(?:p|b)\w{0,6}[\s_-]*(?:sil|kapat)|anonymi[sz]e|anonimlestir",
- "saklama": r"retention|saklama[\s_-]*sure|\bprunable\b|expireafterseconds|delete\s+from[^;\n]{0,160}interval|imha[\s_-]*politika",
+ "hesap_silme": r"(?:delete|remove|destroy|close)[\s_-]?(?:my[\s_-]?)?(?:account|user)|account[\s_-]?delet\w*|hesa(?:p|b)\w{0,6}[\s_-]*(?:sil|kapat)|anonymi[sz]e(?!_?ip)|anonimlestir",
+ "saklama": r"retention|saklama[\s_-]*sure|\bprunable\b|expireafterseconds|delete\s+from[^;\n]{0,160}interval|imha[\s_-]*politika|sub(?:day|week|month|year)s?\([^)\n]*\)\)+\s*(?:->(?!delete|forcedelete)\w+\([^)\n]*\)\s*){0,3}->(?:force)?delete\(",
  "herkese_acik": r"allow\s+(?:[\w,\s]{0,40}\b)?(?:write|create|update|delete)\b[\w,\s]{0,40}:\s*if\s+true|disable\s+row\s+level\s+security",
  "herkese_okunur": r"allow\s+(?:read|get|list)[\s,\w]{0,20}:\s*if\s+true",
  "acik_depolama": r"acl[\"']?\s*[:=]\s*[\"']public-read|publicread\b|storepublicly|disk\([\"']public[\"']\)|public:\s*true[^\n]{0,60}bucket|createbucket\([^)\n]{0,80}public:\s*true",
@@ -71,8 +74,10 @@ SIG = {
  "ileti_gonderim": r"nodemailer|sendmail\s*\(|\bmail::|phpmailer|resend\.emails|@sendgrid|sgmail|mailgun|mailchimp|brevo|sendinblue|netgsm|iletimerkezi|twilio|send_mail\s*\(|smtplib|client-ses|actionmailer|mailkit|smtpclient|javamailsender|onesignal|messaging\(\)\.send",
  "ileti_pazarlama": r"\b(?:newsletters?|campaigns?|kampanya(?!_?(?:indirim|kod|fiyat|tutar))\w{0,12}|bulten\w{0,12}|toplu_?(?:sms|mail|eposta)\w*|bulk_?(?:sms|e?mail)\w*)\b",
  "ileti_zayif": r"\b(?:promosyon\w{0,8}|marketing|promo_?mail)\b",
- "ileti_ret": r"unsubscribe|abonelikten[\s_-]*(?:cik|ayril)|bulten\w{0,12}[\s_-]*(?:cik|ayril)|listeden[\s_-]*cik|opt[\s_-]?out|ret[\s_-]*bildirimi|(?:iptal|ret)\s+icin\s+[\"']?ret\b|\bret\s+yaz",
- "ileti_iys": r"iys\.org|iys_?api|\biys\b|ileti yonetim sistemi",
+ "ileti_ret": r"list-unsubscribe|/[\w/{}$:.-]{0,60}(?:unsubscribe|opt-?out)|route\([\"'][\w.-]*unsubscribe|unsubscribe[\s_-]?(?:url|link|page|token)|\{\{?\s*\$?unsubscribe|\*\|unsub|>\s*unsubscribe|\bto unsubscribe|abonelikten[\s_-]*(?:cik|ayril)|bulten\w{0,12}[\s_-]*(?:cik|ayril)|listeden[\s_-]*cik|(?:iptal|ret)\s+icin\s+[\"']?ret\b|\bret\s+yaz",
+ "ileti_ret_zayif": r"unsubscribe|opt[\s_-]?out|ret[\s_-]*bildirimi",
+ "ileti_iys": r"iys\.org|\biys[_-]?(?:api|brand|marka|kod|code|recipient|alici|sync|consent|client|service|servis|token|filter|kayit|aktar)\w*",
+ "ileti_iys_kelime": r"\biys\b|ileti yonetim sistemi",
  "ileti_onay": r"ticari[\s_-]*elektronik[\s_-]*ileti|marketing_?(?:consent|opt_?in|permission|approved|allowed)|pazarlama[\s_-]*izn|sms_?izni|ileti_?izni|ileti_?onay|opt_?in(?:_at|_date|_source)?\b",
  "ileti_varsayilan": r"opt_?out(?!_?(?:count|at|reason|date))\w{0,10}[^\n;,]{0,60}default\w{0,5}[\s(:=]{1,4}(?:false|0)\b|\b(?:marketing|newsletter|bulten|kampanya|sms)_?(?:consent|opt_?in|permission|allowed|izni?|onayi?)\w{0,6}[^\n;,]{0,60}default\w{0,5}[\s(:=]{1,4}(?:true|1)\b",
  # 4 künye
@@ -107,14 +112,29 @@ SIG = {
 }
 RX = {k: re.compile(v) for k, v in SIG.items()}
 ORNEK = re.compile(r"your|example|ornek|x{4}|placeholder|dummy|buraya")
-YER_TUTUCU = re.compile(r"\[[^\]\n]{0,60}(?:doldurulacak|buraya|eklenecek)[^\]\n]{0,30}\]|lorem ipsum")
+YER_TUTUCU = re.compile(r"\[[^\]\n]{0,60}(?:doldurulacak|buraya|eklenecek)[^\]\n]{0,30}\]|lorem ipsum|(?<!yeni )\b(?:icerigi|icerik|met(?:in|ni))\b[^\n.]{0,60}\beklenecek")
+YONETIM = re.compile(r"(^|/)(?:admin|filament|nova|panel|backoffice|yonetim)\w*/", re.I)
+# Künyede örnek değer. "Örnek Mah." gerçekten var olduğu için tek başına şüpheli sayılmaz.
+SAHTE = {"kunye_adres": re.compile(r"\b(?:demo|deneme|test|lorem|ornek)\s+(?:cad|sok|sk\b|bulv)|\b(?:demo|deneme|test|lorem)\s+mah"),
+         "kunye_telefon": re.compile(r"000[\s.-]?00[\s.-]?00|555[)\s.-]*555[\s.-]?55[\s.-]?55|123[\s.-]?45[\s.-]?67"),
+         "kunye_eposta": re.compile(r"@(?:example|ornek|demo|test|domain|siteniz)\.")}
+ARAYUZ = SABLON | {".jsx", ".tsx", ".vue", ".svelte", ".astro"}  # test verisi ve betiklerdeki örnekler gürültü olur
+def kunye_turu(k, low, m):
+    """'gercek', 'sahte' veya 'ipucu' (form alanındaki örnek)"""
+    if k not in SAHTE: return "gercek"
+    bas = low.rfind("\n", 0, m.start()) + 1
+    if re.search(r"placeholder\s*[:=][^>\n]*$", low[max(bas, m.start() - 80):m.start()]): return "ipucu"
+    return "sahte" if SAHTE[k].search(low[max(bas, m.start() - 40):m.end() + 30].split("\n")[0]) else "gercek"
+# Boş kalırsa sorun olan sayfalar
+YASAL_YOL = re.compile(r"kvkk|aydinlatma|gizlilik|privacy|kisisel|mesafeli|sozlesme|iade|cayma|cerez|cookie|kosul|terms|bilgilendirme|islem-?rehber")
+KVKK_YOL = re.compile(r"kvkk|aydinlatma|kisisel")
 
 # Envanter: hangi veri, hangi servis. Raporda aydınlatma metniyle karşılaştırılır.
 VERI = {"e-posta": r"e_?-?mail|e_?-?posta", "telefon": r"telefon|phone|\bgsm\b", "ad soyad": r"ad_?soyad|full_?name|first_?name|soyad|musteri_?ad|customer_?name",
         "adres": r"\badres\w{0,6}\b|(?<!ip_)(?<!mac_)(?<!e)address(?:_?line|es)?\b", "TC kimlik no": r"\btckn\b|tc_?kimlik|\btc_?no\b", "doğum tarihi": r"dogum_?tarih|birth_?da|date_?of_?birth",
         "konum": r"geolocation|geolocator|\blatitude\b|\benlem\b|cllocation", "IP adresi": r"ip_?addr|remote_?addr|client_?ip|x-forwarded-for",
         "ses kaydı": r"call_?recording|ses_?kaydi|gorusme_?kaydi", "sağlık verisi": r"kan_?grubu|hastalik|saglik_?(?:bilgi|durum|verisi)|\bpatient\b"}
-SERVIS = {"OpenAI": r"api\.openai|\bopenai\b", "Anthropic": r"anthropic", "Google Gemini": r"generativelanguage|@google/genai|google\.generativeai", "Supabase": r"supabase", "Firebase": r"firebase", "AWS": r"amazonaws|@aws-sdk|\bboto3\b", "Cloudflare R2": r"r2\.cloudflarestorage|r2\.dev",
+SERVIS = {"OpenAI": r"api\.openai|openai-php|openai\\laravel|(?:from|import|require\()\s*[\"']?openai\b|new openai\(|@ai-sdk/openai|langchain_openai|openai_api_key", "Anthropic": r"api\.anthropic|@anthropic-ai/|(?:from|import)\s+anthropic\b|new anthropic\(|@ai-sdk/anthropic|langchain_anthropic|anthropic_api_key", "Google Gemini": r"generativelanguage|@google/genai|google\.generativeai", "Supabase": r"supabase", "Firebase": r"firebase", "AWS": r"amazonaws|@aws-sdk|\bboto3\b", "Cloudflare Web Analytics": r"cloudflareinsights", "Cloudflare R2": r"r2\.cloudflarestorage|r2\.dev",
           "Stripe": r"api\.stripe|@stripe|\bstripe\(", "Sentry": r"@sentry|sentry_sdk|sentry_flutter", "SendGrid": r"sendgrid", "Mailgun": r"mailgun", "Resend": r"\bresend\.emails|from [\"']resend", "Mailchimp": r"mailchimp", "Twilio": r"twilio", "OneSignal": r"onesignal",
           "Google Analytics/Tag Manager": r"googletagmanager|google-analytics|\bgtag\(|react-ga", "Meta Pixel": r"\bfbq\(|connect\.facebook\.net", "Hotjar": r"hotjar", "Microsoft Clarity": r"clarity\.ms", "TikTok Pixel": r"analytics\.tiktok", "Yandex Metrica": r"mc\.yandex",
           "PostHog": r"posthog", "Mixpanel": r"mixpanel", "Google Fonts": r"fonts\.(?:googleapis|gstatic)", "reCAPTCHA": r"recaptcha", "YouTube gömme": r"youtube\.com/embed", "WhatsApp Cloud API": r"graph\.facebook\.com|whatsapp_?(?:business|cloud|token)", "Vercel": r"@vercel/", "RevenueCat": r"revenuecat|purchases_flutter"}
@@ -155,7 +175,7 @@ LOG_VERI = re.compile(r"\breq(?:uest)?\.body\b(?!\.\w)|request->all\(\)|\btckn\b
 
 # ---------------------------------------------------------------- maskeleme
 ACIK = {"aydinlatma", "gizlilik", "metin_linki", "cerez_onayi", "kunye_sayfa", "kunye_unvan", "kunye_sicil", "kunye_kep", "etbis", "islem_rehberi", "yenileme_metni", "on_bilgilendirme", "mesafeli", "cayma", "iptal_yolu",
-        "ileti_ret", "ileti_iys", "ileti_onay", "gorusme_bildirimi", "icerik_sikayet", "yer_tutucu", "hesap_silme", "saklama", "izleyici"}
+        "ileti_ret", "ileti_ret_zayif", "ileti_iys", "ileti_iys_kelime", "ileti_onay", "gorusme_bildirimi", "icerik_sikayet", "yer_tutucu", "hesap_silme", "saklama", "izleyici"}
 IZINLI = set("password passwd parola sifre pwd email e-mail eposta e-posta tel text checkbox file telefon phone name ad id post get users user kullanici kullanicilar musteri md5 sha1 sha256 base64 hex utf8 utf-8 submit true false public public-read kvkk consent subscription payment".split())
 LIT = re.compile(r"(['\"`])((?:\\.|(?!\1).){0,400}?)\1")
 GIZLI_ANAHTAR = re.compile(r"((?:" + P + r"|pass|secret|token|salt|\bsid|_sid|credential|key|auth)\w*[\"']?\s*(?:=>|[:=])\s*)(?![\"'`$({\[]|\s)([^\s,;)}]{4,})", re.I)
@@ -194,7 +214,7 @@ def strip_strings(s):
 class Bulgu:
     def __init__(self):
         self.h, self.n, self.f = {}, {}, {}
-        self.veri, self.servis, self.metinler = {}, {}, []
+        self.veri, self.servis, self.metinler, self.bos = {}, {}, [], []
     def add(self, k, yer, metin, ayar=False):
         self.n[k] = self.n.get(k, 0) + 1
         self.f.setdefault(k, set()).add(re.sub(r":\d+$", "", yer))
@@ -246,7 +266,10 @@ def scan_text(b, yer, t, ext=".html", kod=True, envanter=True):
         son = -1
         for m in rx.finditer(low):
             if k == "sir_kodda" and ORNEK.search(m[0]): continue
-            i, g = goster(m)
+            i, g = goster(m); tur = kunye_turu(k, low, m)
+            if tur != "gercek":
+                if tur == "sahte" and (not kod or ext in ARAYUZ or ".blade." in yer(i)): b.add("kunye_sahte", yer(i), g, ayar)
+                continue
             if i != son: b.add(k, yer(i), g, ayar)
             son = i
     if envanter:
@@ -298,18 +321,30 @@ def isle(isler):
         except (OSError, RuntimeError, ImportError): pass
     return [dosya_tara(x) for x in isler]
 
-def scan_code(root):
-    root = Path(root).resolve(); b = Bulgu(); test, isler, atla, uzanti, klasor, t0 = [], [], [], {}, set(), time.time(); gizli, belge = [], 0
+def git_yoksay(root):
+    """.gitignore'a uyan, izlenmeyen dosya ve klasörler (klasörler / ile biter). Git yoksa boş."""
+    try: r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired): return set()
+    return set() if r.returncode else {x for x in r.stdout.decode("utf-8", "replace").split("\0") if x not in ("", "./")}
+
+def scan_code(root, haric=()):
+    root = Path(root).resolve(); yoksay, yok = git_yoksay(root), []; haric = [h.replace("\\", "/").strip("/") for h in haric]
+    disla = lambda rel, ad: any(fnmatch(rel, h) or fnmatch(ad, h) for h in haric)
+    b = Bulgu(); test, isler, atla, uzanti, klasor, t0 = [], [], [], {}, set(), time.time(); gizli, belge = [], 0
     for d, ds, fs in os.walk(root):
         kok = Path(d) == root; tut = []
         for x in sorted(ds):
             if x in SKIP_DIRS or kok and x in KOK_SKIP: klasor.add(Path(d, x).relative_to(root).as_posix())
+            elif disla(Path(d, x).relative_to(root).as_posix(), x): klasor.add(Path(d, x).relative_to(root).as_posix())
             elif x.startswith("."):
                 if x != ".git": gizli.append(Path(d, x).relative_to(root).as_posix())
+            elif Path(d, x).relative_to(root).as_posix() + "/" in yoksay: yok.append(Path(d, x).relative_to(root).as_posix() + "/")
             else: tut.append(x)
         ds[:] = tut
         for f in sorted(fs):
             p = Path(d, f); rel = p.relative_to(root).as_posix(); ext = p.suffix.lower()
+            if disla(rel, f): continue
+            if rel in yoksay and ext in KOD | SABLON | METIN: yok.append(rel); continue
             if ext not in KOD | SABLON | METIN:
                 if ext and ext not in IKILI and not f.startswith("."): uzanti[ext] = uzanti.get(ext, 0) + 1
             elif SKIP_FILES.search(f) or ext in {".md", ".txt"} and not MD_ICERIK.search(rel): belge += 1
@@ -320,7 +355,7 @@ def scan_code(root):
         if durum == "ok": b.ekle(x)
         else: atla.append(rel)
     git = gizli_dosyalar(root, b)
-    return b, {"dosya": len(isler) - len(atla), "test_dosyasi_atlandi": len(test), "test_klasorleri": sorted({r.rsplit("/", 1)[0] if "/" in r else "." for r in test})[:12], "belge_atlandi": belge, "gizli_klasorler": gizli[:12], "okunamayan_veya_buyuk": atla[:20], "atlanan_klasorler": sorted(klasor)[:20],
+    return b, {"dosya": len(isler) - len(atla), "test_dosyasi_atlandi": len(test), "test_klasorleri": sorted({r.rsplit("/", 1)[0] if "/" in r else "." for r in test})[:12], "belge_atlandi": belge, "gizli_klasorler": gizli[:12], "gitin_yoksaydiklari": sorted(yok)[:20], "okunamayan_veya_buyuk": atla[:20], "atlanan_klasorler": sorted(klasor)[:20],
                "taninmayan_uzantilar": dict(sorted(uzanti.items(), key=lambda x: -x[1])[:12]), "git": git, "sure_sn": round(time.time() - t0, 1)}
 
 def gizli_dosyalar(root, b):
@@ -336,26 +371,40 @@ def gizli_dosyalar(root, b):
     return git
 
 # ---------------------------------------------------------------- canlı site
+CERCEVE = {"nav", "header", "footer", "aside"}
 class Sayfa(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True); self.links, self.text, self.ham, self.skip, self.a = [], [], [], 0, None
+        self.ana, self.cerceve, self.main_var, self.ana_metin, self.dis_metin, self.ana_link = 0, 0, False, [], [], []
     def handle_starttag(self, t, a):
         d = {k: (v or "") for k, v in a}
         self.ham.append(f"<{t} " + " ".join(k + (f'="{v[:300]}"' if v else "") for k, v in d.items()) + ">")
         if t in ("script", "style"): self.skip += 1
+        if t == "main": self.ana += 1; self.main_var = True
+        if t in CERCEVE: self.cerceve += 1
+        if t in ("a", "iframe", "embed", "object") and (self.ana or not self.cerceve): self.ana_link.append((bool(self.ana), t, d.get("href", "")))
         if t == "a": self.links.append([d.get("href", ""), ""]); self.a = self.links[-1]
     def handle_endtag(self, t):
         if t in ("script", "style") and self.skip: self.skip -= 1
         if t == "a": self.a = None
+        if t == "main" and self.ana: self.ana -= 1
+        if t in CERCEVE and self.cerceve: self.cerceve -= 1
         if t in ("p", "div", "li", "br", "td", "h1", "h2", "h3", "footer"): self.text.append("\n")
     def handle_data(self, d):
         if self.skip: self.ham.append(d[:20000])
         else:
             self.text.append(d)
+            if self.ana: self.ana_metin.append(d)
+            elif not self.cerceve: self.dis_metin.append(d)
             if self.a: self.a[1] += d[:80]
+    def icerik(self):
+        """<main> içi; yoksa menü, üst ve alt bilgi dışındaki metin. (metin, metnin başka yerde olma ihtimali)"""
+        t = " ".join("".join(self.ana_metin if self.main_var else self.dis_metin).split())
+        ls = [(e, h) for ana, e, h in self.ana_link if ana or not self.main_var]
+        return t, not t or any(e != "a" or re.search(r"\.(?:pdf|docx?)\b", h, re.I) for e, h in ls) or len(ls) > 2
 
 # Yalnızca okunacak sayfalar. Silme/iptal/çıkış gibi GET ile işlem yapabilecek adreslere gidilmez.
-ILGILI = re.compile(r"kvkk|aydinlatma|gizlilik|privacy|iletisim|contact|hakkimizda|about|kunye|mesafeli|sozlesme|iade|cayma|cerez|cookie|kayit|register|signup|fiyat|pricing|paket|terms|kosul|sikayet|bilgilendirme|rehber|erisilebilirlik|kisisel|ulasin|hukuk|yasal|legal")
+ILGILI = re.compile(r"kvkk|aydinlatma|gizlilik|privacy|iletisim|contact|hakkimizda|about|kunye|mesafeli|sozlesme|iade|cayma|cerez|cookie|kayit|register|signup|fiyat|pricing|paket|terms|kosul|sikayet|bilgilendirme|islem[\s_-]*rehber|erisilebilirlik|kisisel|ulasin|hukuk|yasal|legal")
 TEHLIKE = re.compile(r"\bsil\b|/sil|delete|remove|log-?out|sign-?out|cikis|kapat|satin|dondur|yeniden|gonder|kayit-?ol|indir|unsubscribe|abonelikten|iptal(?!\w*[-_](?:ve[-_])?iade)|cancel|fesh|fesih|confirm|onayla|dogrula|verify|activate|aktif|kabul|reddet|accept|sepet|cart|\bekle|\badd\b|/kur\b|alarm|/api/")
 
 def kaynak(u):
@@ -389,30 +438,34 @@ def scan_url(url, limit=15, sure=120):
                     if not x: break
                     parca.append(x); boy += len(x)
                 ham, cs, son = b"".join(parca), r.headers.get_content_charset(), r.geturl()
+                if r.headers.get("cf-ray"): b.servis.setdefault("Cloudflare (CDN)", []).append(son)
         except HTTPError as e: hata.append(f"{u} -> {e.code}"); continue
         except Exception as e: hata.append(f"{u} -> {e if isinstance(e, OSError) and 'yönlendi' in str(e) else type(e).__name__}"); continue
         m = re.search(rb"<meta[^>]{0,200}charset=[\"']?([\w-]+)", ham[:4096], re.I)
         try: html = ham.decode(cs or (m[1].decode() if m else "utf-8"), "replace")
         except LookupError: html = ham.decode("utf-8", "replace")
         if any(x["url"].rstrip("/") == son.rstrip("/") for x in pages): continue
-        s = Sayfa(); s.feed(html); metin = "".join(s.text)
+        s = Sayfa(); s.feed(html); metin = "".join(s.text); icerik, belirsiz = s.icerik()
         if not pages: info["https"], info["ilk_yanit_cerezleri"] = son.startswith("https://"), sorted(c.name for c in jar)
-        pages.append({"url": son, "metin_uzunlugu": len(metin.strip())})
+        pages.append({"url": son, "metin_uzunlugu": len(metin.strip()), "icerik_uzunlugu": len(icerik)})
+        if YASAL_YOL.search(norm(urlparse(son).path)) and (len(icerik) < 300 or YER_TUTUCU.search(norm(icerik)) and len(icerik) < 600): b.bos.append((son, len(icerik), not belirsiz))
         scan_text(b, lambda i, son=son: son, metin, ".html", False, False)
         # öznitelik ve script izleri yalnızca etiketlerde görünür
         ham_metin = "\n".join(s.ham); hn = norm(ham_metin)
-        for k in ("izleyici", "cerez_onayi", "veri_formu", "sifre_alani", "kunye_telefon", "kunye_eposta", "riza_onisaretli", "aydinlatma", "gizlilik", "metin_linki"):
-            m = RX[k].search(hn)
+        for k in ("izleyici", "izleyici_cerezsiz", "cerez_onayi", "veri_formu", "sifre_alani", "kunye_telefon", "kunye_eposta", "riza_onisaretli", "aydinlatma", "gizlilik", "metin_linki"):
+            m = next((m for m in RX[k].finditer(hn) if kunye_turu(k, hn, m) == "gercek"), None)
             if m: b.add(k, son, ham_metin[hn.rfind("\n", 0, m.start()) + 1:].split("\n", 1)[0][:300])
         for ad, rx in SERVIS.items():
             if rx.search(hn): b.servis.setdefault(ad, []).append(son)
-        nm = norm(metin)
+        nm = norm(icerik)
         if len(nm) > 1200 and re.search(r"aydinlatma|gizlilik|privacy|kvkk", norm(urlparse(son).path)): b.metinler.append((son, nm))
         for h, yazi in s.links:
             try: v = urldefrag(urljoin(son, h))[0]; uygun = v.startswith("http") and ayni(v, url) and not urlparse(v).query
             except ValueError: continue
             yol = norm(urlparse(v).path)
             if uygun and v not in seen and not TEHLIKE.search(yol) and (ILGILI.search(yol) or ILGILI.search(norm(yazi))): q.append(v)
+        # sayfa hakkı önce yasal sayfalara, en son blog yazılarına gider
+        q.sort(key=lambda v: 2 if re.search(r"/(?:blog|haber\w*|news|makale\w*)/", urlparse(v).path) else 0 if YASAL_YOL.search(norm(urlparse(v).path)) or re.search(r"iletisim|contact|kunye", norm(urlparse(v).path)) else 1)
     info["js_ile_ciziliyor_olabilir"] = bool(pages) and pages[0]["metin_uzunlugu"] < 400
     return b, info
 
@@ -445,14 +498,18 @@ def karar(b, canli, git=True, https=True):
     elif var("herkese_okunur"): ekle("1d", "Herkese açık veri kuralı", "İNCELE", "Bu koleksiyonu herkes okuyabiliyor; içinde kişisel veri var mı?", "herkese_okunur")
     if var("acik_depolama"): ekle("1e", "Herkese açık dosya depolama", "İNCELE", "Bu alana kişisel belge, ses veya fotoğraf yazılıyor mu? Adresi bilen açabilir mi?", "acik_depolama")
 
-    toplar = var("veri_formu", "veri_model", "ozel_nitelikli", "sifre_alani")
+    toplar = var("veri_formu", "veri_formu_dinamik", "veri_model", "ozel_nitelikli", "sifre_alani")
     if toplar:
-        ay = var("aydinlatma")
-        ekle("2a", "KVKK aydınlatma metni", "İZ VAR" if ay else "EKSİK" if (var("veri_formu") or canli) and not var("gizlilik") else "İNCELE",
+        kb = [x for x in b.bos if KVKK_YOL.search(norm(urlparse(x[0]).path))]
+        bos = bool(kb) and not any(KVKK_YOL.search(norm(ad)) for ad, _ in b.metinler)  # bağlantı var ama açtığı sayfa boş
+        ay = var("aydinlatma") and not bos
+        ekle("2a", "KVKK aydınlatma metni", "İZ VAR" if ay else ("EKSİK" if any(x[2] for x in kb) else "İNCELE") if bos else "EKSİK" if (var("veri_formu") or canli) and not var("gizlilik") else "İNCELE",
              "Metin izi var; veri alınan yerde gösterildiğini ve m.10 unsurlarını doğrula." if ay else
+             "Aydınlatma sayfası var ama içeriği boş görünüyor: " + kb[0][0] if bos else
              "Kişisel veri alınıyor, aydınlatma metni izi yok." + (" Gizlilik politikası var; tek başına yetmeyebilir, içeriğini oku." if var("gizlilik") else "")
-             + ("" if var("veri_formu") or canli else " Yalnızca veri modeli görüldü; arayüz başka depoda olabilir."), "veri_formu", "veri_model", "aydinlatma", "gizlilik")
-        yok = sorted(b.dosyalar("veri_formu") - b.dosyalar("aydinlatma", "gizlilik", "metin_linki"))
+             + (" Alan adları döngüyle yazılan form var; hangi verileri aldığını oku." if var("veri_formu_dinamik") else "")
+             + ("" if var("veri_formu", "veri_formu_dinamik") or canli else " Yalnızca veri modeli görüldü; arayüz başka depoda olabilir."), "veri_formu", "veri_formu_dinamik", "veri_model", "aydinlatma", "gizlilik")
+        yok = sorted(b.dosyalar("veri_formu", "veri_formu_dinamik") - b.dosyalar("aydinlatma", "gizlilik", "metin_linki"))
         if yok and ay: ekle("2a+", "Metne bağlantı vermeyen formlar", "İNCELE", "Sitede metin olması yetmez; dışarıdan kişilerin doldurduğu formlara bak: " + kisalt(yok, 25))
     else: ekle("2a", "KVKK aydınlatma metni", "İZ YOK", "Kişisel veri alanı görülmedi. Form veya model varsa elle bul.")
     for ad, t in b.metinler[:6]:
@@ -462,6 +519,7 @@ def karar(b, canli, git=True, https=True):
     if var("riza_onisaretli"): ekle("2c", "Önceden işaretli onay kutusu", "EKSİK", "Onay etkin bir hareketle verilmeli.", "riza_onisaretli")
     if var("izleyici"): ekle("2d", "Çerez ve izleyici onayı", "İNCELE" if var("cerez_onayi") else "EKSİK",
         "Onay izi var; izleyicinin onaydan ÖNCE ve Reddet'ten SONRA çalışmadığını tarayıcıda doğrula." if var("cerez_onayi") else "İzleme kodu var, onay mekanizması izi yok.", "izleyici", "cerez_onayi")
+    elif var("izleyici_cerezsiz"): ekle("2d", "Çerez ve izleyici onayı", "İNCELE", "Cloudflare Web Analytics var. Çerez kullanmadığını belirtir; tarayıcıda ölçerek doğrula ve metinde yazıldığına bak.", "izleyici_cerezsiz", "cerez_onayi")
     if b.servis: ekle("2e", "Yurt dışına aktarım ve dış servisler", "İNCELE", "Hangi kişisel verinin gittiğini, metinde yazıp yazmadığını ve KVKK m.9 dayanağını belirle: " + ", ".join(sorted(b.servis)))
     if not canli:
         if var("sifre_alani", "sifre_hash", "sifre_yonetilen"): ekle("2f", "Hesap silme ve saklama süresi", "İZ VAR" if var("hesap_silme") and var("saklama") else "İNCELE",
@@ -473,12 +531,14 @@ def karar(b, canli, git=True, https=True):
     if canli and (paz or var("ileti_onay")): ekle("3", "Ticari ileti", "İNCELE", "Sitede pazarlama/bülten izi var; gönderilen gerçek bir iletiyi ve kayıt formundaki onayı incele.", "ileti_pazarlama", "ileti_onay")
     elif not canli and var("ileti_gonderim") and (paz or var("ileti_zayif")):
         guclu = paz and ayni_dosya("ileti_gonderim", "ileti_pazarlama")
-        ks = ("ileti_gonderim", "ileti_pazarlama", "ileti_zayif", "ileti_ret", "ileti_onay", "ileti_iys")
-        if var("ileti_ret"): ekle("3a", "İletide ret yolu", "İZ VAR", "Ret yolu izi var; bağlantının çalıştığını ve gönderimi durdurduğunu doğrula.", *ks)
+        ks = ("ileti_gonderim", "ileti_pazarlama", "ileti_zayif", "ileti_ret", "ileti_ret_zayif", "ileti_onay", "ileti_iys")
+        # Yönetim panelindeki "abonelikten ayrılanlar" listesi alıcıya ret yolu vermez.
+        if any(not YONETIM.search(f) for f in b.dosyalar("ileti_ret")): ekle("3a", "İletide ret yolu", "İZ VAR", "Ret yolu izi var; bağlantının çalıştığını ve gönderimi durdurduğunu doğrula.", *ks)
+        elif var("ileti_ret", "ileti_ret_zayif"): ekle("3a", "İletide ret yolu", "İNCELE", "Yalnızca sütun, işlev veya yönetim paneli izi var. Alıcının iletiden ulaşacağı bağlantı ya da adres görülmedi.", *ks)
         else: ekle("3a", "İletide ret yolu", "EKSİK" if guclu else "İNCELE", "Pazarlama iletisi izi var, ret yolu izi yok." if guclu else "Gönderim ve pazarlama izleri ayrı dosyalarda; kampanya gerçekten gönderiliyor mu?", *ks)
         ekle("3b", "Önceden alınmış onay ve İYS", "İZ VAR" if var("ileti_onay") and var("ileti_iys") and not var("ileti_varsayilan") else "İNCELE",
              ("Varsayılan değer izinli görünüyor: hiç onay vermemiş kişiye gönderim yapılıyor mu? " if var("ileti_varsayilan") else "") +
-             ("Onay kaydı izi var." if var("ileti_onay") else "Onay kaydı izi yok; ret etmemiş olmak onay sayılmaz.") + (" İYS izi var." if var("ileti_iys") else " İYS izi yok."), "ileti_varsayilan", "ileti_onay", "ileti_iys")
+             ("Onay kaydı izi var." if var("ileti_onay") else "Onay kaydı izi yok; ret etmemiş olmak onay sayılmaz.") + (" İYS bağlantısı izi var." if var("ileti_iys") else " İYS yalnızca kelime olarak geçiyor; aktarım izi yok." if var("ileti_iys_kelime") else " İYS izi yok."), "ileti_varsayilan", "ileti_onay", "ileti_iys", "ileti_iys_kelime")
     elif not canli: ekle("3", "Ticari ileti", "İZ YOK", "Pazarlama iletisi izi bulunmadı; Mailchimp/Brevo gibi bir panelden gönderim yapılıyor mu, kullanıcıya sor.", "ileti_gonderim")
 
     ku = {"kunye_unvan": "unvan", "kunye_adres": "adres", "kunye_telefon": "telefon", "kunye_eposta": "e-posta", "kunye_sicil": "MERSİS/vergi/sicil no"}
@@ -487,6 +547,7 @@ def karar(b, canli, git=True, https=True):
     yok = [v for k, v in ku.items() if k not in b]; web = canli or var("kunye_sayfa", "veri_formu", "odeme")
     ekle("4", "Künye ve iletişim bilgisi", "İZ YOK" if not web else "İZ VAR" if not yok else "EKSİK" if canli and len(yok) >= 3 else "İNCELE",
          "Arayüz izi yok." if not web else "Bütün temel bilgilerin izi var." if not yok else "İzi bulunamayan: " + ", ".join(yok) + ". Bilgi veritabanından/ayardan geliyor olabilir.", "kunye_sayfa", *ku)
+    if var("kunye_sahte"): ekle("4a", "Örnek görünen iletişim bilgisi", "İNCELE", "Adres, telefon veya e-posta şablondan kalmış görünüyor. Künyede sayılmadı; gerçek mi, doğrula.", "kunye_sahte")
     if satis:
         ekle("4b", "ETBİS kaydı", "İNCELE", "Kayıt koddan anlaşılamaz, kullanıcıya sor: kendi sitesinden veya uygulamasından satış yapan, satışa başlamadan önce ETBİS'e kaydolmalı."
              + (" Sitede ETBİS izi var; kaydın bu alan adını kapsadığını doğrula." if var("etbis") else ""), "etbis")
@@ -515,6 +576,8 @@ def karar(b, canli, git=True, https=True):
     elif not canli: ekle("6a", "Satış öncesi bilgilendirme", "İZ YOK", "Ödeme veya sepet izi yok.")
     if var("kart_verisi"): ekle("6e", "Kart verisi", "İNCELE", "Kart numarası/CVV kendi sunucundan geçiyor veya saklanıyor mu? CVV hiçbir koşulda saklanmamalı.", "kart_verisi")
     if var("yer_tutucu"): ekle("7", "Doldurulmamış metin", "EKSİK" if canli else "İNCELE", "Metinde şablondan kalmış, doldurulmamış yer var.", "yer_tutucu")
+    if b.bos: ekle("7a", "Boş yasal sayfa", "EKSİK" if any(x[2] for x in b.bos) else "İNCELE", "Menü ve alt bilgi dışında neredeyse metin yok: " + kisalt([f"{u} ({n} karakter)" for u, n, _ in b.bos])
+        + ("" if all(x[2] for x in b.bos) else ". Bazılarında metin PDF'te olabilir veya JS ile çiziliyor olabilir; tarayıcıda aç"))
     return R
 
 def yaz(baslik, info, R, b):
@@ -531,6 +594,7 @@ def main():
     for s in (sys.stdout, sys.stderr): s.reconfigure(encoding="utf-8")
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("yol", nargs="?", help="proje klasörü"); a.add_argument("--url", help="kendi canlı siteniz"); a.add_argument("--json", help="ayrıntılı çıktı dosyası")
+    a.add_argument("--haric", action="append", default=[], metavar="DESEN", help="taranmayacak klasör veya dosya; tekrarlanabilir (ör. --haric eski --haric '*.yedek.php')")
     a.add_argument("--hata-kodu", action="store_true", help="EKSİK varsa 1 ile çık (CI için)")
     o = a.parse_args(); rapor, hepsi = {}, []
     if not o.yol and not o.url: a.error("proje yolu veya --url gerekli")
@@ -539,7 +603,7 @@ def main():
     if o.yol:
         root = Path(o.yol).resolve()
         if not root.is_dir(): a.error(f"klasör yok: {root}")
-        b, info = scan_code(root); R = karar(b, False, info["git"]); hepsi += R
+        b, info = scan_code(root, o.haric); R = karar(b, False, info["git"]); hepsi += R
         rapor["kod"] = {"bilgi": info, "veri": b.veri, "servis": b.servis, "sonuc": R}; yaz(f"KOD: {root.name}", info, R, b)
         if not info["dosya"]: print("\nUYARI: taranacak dosya bulunamadı; sonuçlar anlamsız.")
     if o.url:

@@ -1,5 +1,5 @@
 """python test_tara.py : eksikli, düzgün ve alakasız örnek projelerle tarayıcıyı dener."""
-import tempfile, threading, time, unittest
+import subprocess, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tara
@@ -18,7 +18,7 @@ IYI = {
  "mail.js": "require('nodemailer'); const t='Kampanya! Abonelikten çık'; // x\nconst iys = 'iys.org.tr'; const marketing_consent = 1\n",
  "odeme.jsx": "import 'iyzipay'\n<p>Aylık plan. Dönem sonunda otomatik yenilenir.</p><a>Aboneliği iptal et</a>\n<a>Ön Bilgilendirme Formu</a><a>Mesafeli Satış Sözleşmesi</a><a>Cayma Hakkı</a>\n",
  "yukle.jsx": "<input type=\"file\"/> <a href=\"/yorumlar\">yorumlar</a>\n<button>Şikâyet et</button>\n",
- "Footer.jsx": "<p>Örnek Yazılım Ltd. Şti. Vergi No 1</p>\n<p>Gül Mah. Lale Sok. No: 5</p>\n<a href=\"tel:+902120000000\">ara</a> <a href=\"mailto:info@ornek.com\">yaz</a> <p>KEP: ornek@hs01.kep.tr</p> <a href=\"/islem-rehberi\">İşlem Rehberi</a>\n",
+ "Footer.jsx": "<p>Örnek Yazılım Ltd. Şti. Vergi No 1</p>\n<p>Gül Mah. Lale Sok. No: 5</p>\n<a href=\"tel:+902123450607\">ara</a> <a href=\"mailto:info@gulyazilim.com.tr\">yaz</a> <p>KEP: ornek@hs01.kep.tr</p> <a href=\"/islem-rehberi\">İşlem Rehberi</a>\n",
 }
 # Her yığında düz metin şifre: (dosyalar, beklenen durum)
 DUZ = {
@@ -162,7 +162,75 @@ class T(unittest.TestCase):
         for t in ("<input type=\"checkbox\" name=\"izin\" " * 400, "password " * 3000, "{ email: " * 3000, "a" * 200_000):
             t0 = time.time(); tara.scan_text(tara.Bulgu(), str, t); self.assertLess(time.time() - t0, 5)
 
+    def neden(self, d, no, canli=False):
+        b, _ = self.tara(d); return next((x["neden"] for x in tara.karar(b, canli) if x["no"] == no), "")
+    def test_ip_gizleme_hesap_silme_degil(self):
+        for k in ("gtag('config', 'G-1', { anonymize_ip: true })", "ga('set', 'anonymizeIp', true)"): self.assertNotIn("hesap_silme", self.tara({"a.js": k + "\n"})[0])
+        self.assertIn("hesap_silme", self.tara({"a.php": "<?php $user->anonymize();\n"})[0])
+    def test_ornek_iletisim_bilgisi(self):
+        b, r = self.tara({"F.html": "<p>Örnek Mah. Demo Cad. No 1</p>\n<p>0850 000 00 00</p>\n"})
+        self.assertNotIn("kunye_adres", b); self.assertNotIn("kunye_telefon", b); self.assertEqual(r["4a"], "İNCELE")
+        # Örnek Mahallesi gerçekten var; form ipucu da künye değildir
+        b, r = self.tara({"F.html": "<p>Örnek Yazılım, Örnek Mah. Lale Cad. No 1</p>\n<p>0850 300 00 00</p>\n<input type=\"tel\" placeholder=\"0555 555 55 55\">\n"})
+        self.assertIn("kunye_adres", b); self.assertIn("kunye_telefon", b); self.assertNotIn("4a", r)
+        b, _ = self.tara({"F.html": "<input type=\"tel\" placeholder=\"0532 123 45 67\">\n", "a.tsx": "<input placeholder={t('tel', '0532 123 45 67')} />\n"}); self.assertNotIn("kunye_telefon", b); self.assertNotIn("kunye_sahte", b)
+        b, _ = self.tara({"seed.ts": "const t = '0532 123 45 67'\n"}); self.assertNotIn("kunye_telefon", b); self.assertNotIn("kunye_sahte", b)
+    def test_ret_yolu_sutunla_kanitlanmaz(self):
+        posta = {"m.php": "<?php Mail::to($a)->send(new Bulten($kampanya));\n"}
+        for d in ({"m.sql": "ALTER TABLE a ADD unsubscribed_at timestamp;\n"}, {"resources/views/admin/aboneler.blade.php": "<th>Abonelikten ayrılanlar</th>\n"}, {"a.ts": "sub.unsubscribe()\n"}):
+            with self.subTest(str(d)): _, r = self.tara({**posta, **d}); self.assertEqual(r["3a"], "İNCELE")
+        _, r = self.tara(posta); self.assertEqual(r["3a"], "EKSİK")
+        for d in ({"routes/web.php": "<?php Route::get('/bulten/unsubscribe/{token}', X::class);\n"}, {"mail/b.blade.php": "<a href=\"{{ $unsubscribeUrl }}\">Çık</a>\n"}, {"b.html": "<a>Abonelikten ayrıl</a>\n"}, {"h.php": "<?php $h->addTextHeader('List-Unsubscribe', $u);\n"}):
+            with self.subTest(str(d)): _, r = self.tara({**posta, **d}); self.assertEqual(r["3a"], "İZ VAR")
+    def test_iys_kelimesi_aktarim_degil(self):
+        d = {"m.php": "<?php Mail::to($a)->send(new Bulten($kampanya)); $marketing_consent = 1;\n", "s.php": "<?php $h = ['70' => 'Numara İYS listesinde yok'];\n"}
+        _, r = self.tara(d); self.assertEqual(r["3b"], "İNCELE"); self.assertIn("yalnızca kelime", self.neden(d, "3b"))
+        _, r = self.tara({**d, "i.php": "<?php Http::post('https://api.iys.org.tr/consents');\n"}); self.assertEqual(r["3b"], "İZ VAR")
+    def test_otomatik_silme(self):
+        for k in ("Log::where('created_at', '<', now()->subDays(180))->delete();", "Log::where('created_at', '<', now()->subMonths(6))\n    ->where('x', 1)\n    ->forceDelete();"): self.assertIn("saklama", self.tara({"a.php": "<?php " + k + "\n"})[0])
+        self.assertNotIn("saklama", self.tara({"a.php": "<?php $n = Log::where('t', '<', now()->subDays(7))->count(); $x->delete();\n"})[0])
+    def test_donguyle_yazilan_form(self):
+        b, r = self.tara({"iletisim.blade.php": "@foreach ($alanlar as $field)\n<input class=\"x\" wire:model=\"{{ $field }}\">\n@endforeach\n"}); self.assertEqual(r["2a"], "İNCELE")
+        b, r = self.tara({"i.blade.php": "<input wire:model.live=\"email\">\n"}); self.assertEqual(r["2a"], "EKSİK")
+    def test_bot_listesi_servis_degil(self):
+        b, _ = self.tara({"Sayac.php": "<?php $botlar = ['gptbot', 'openai', 'anthropic', 'anthropic-ai', 'claudebot'];\n"}); self.assertEqual(b.servis, {})
+        for k, ad in (("import OpenAI from 'openai'", "OpenAI"), ("from openai import OpenAI", "OpenAI"), ("const O = require(\"openai\")", "OpenAI"), ("$k = env('OPENAI_API_KEY')", "OpenAI"), ("import Anthropic from '@anthropic-ai/sdk'", "Anthropic"), ("import anthropic", "Anthropic"), ("Http::post('https://api.anthropic.com/v1/messages')", "Anthropic")):
+            with self.subTest(k): b, _ = self.tara({"a.js": k + "\n"}); self.assertIn(ad, b.servis)
+    def test_gitignore_ve_haric(self):
+        kotu = "if (u.password == req.body.password) x()\n"
+        k = self.kur({".gitignore": "eski/\n*.gen.js\n", "eski/a.js": kotu, "x.gen.js": kotu, "v2/b.js": kotu, "a.js": "const a = 1\n", "ic/şema.js": "const b = 1\n"})
+        b, i = tara.scan_code(k); self.assertEqual(i["dosya"], 5)  # git deposu değilken hepsi okunur
+        subprocess.run(["git", "init", "-q", str(k)], check=True)
+        b, i = tara.scan_code(k); self.assertEqual((i["dosya"], i["gitin_yoksaydiklari"]), (3, ["eski/", "x.gen.js"])); self.assertEqual(b.f["sifre_duz_karsilastirma"], {"v2/b.js"})
+        b, i = tara.scan_code(k, ["v2"]); self.assertEqual(i["dosya"], 2); self.assertNotIn("sifre_duz_karsilastirma", b)
+        # taranan klasörün kendisi üst depoda yok sayılmışsa sonuç boş kalmamalı
+        b, i = tara.scan_code(k / "eski"); self.assertEqual(i["dosya"], 1)
+        # zorla eklenmiş dosya izleniyordur, taranır
+        subprocess.run(["git", "-C", str(k), "add", "-f", "x.gen.js"], check=True, capture_output=True); b, i = tara.scan_code(k); self.assertEqual(i["dosya"], 4)
+
+    def canli(self, sayfalar):
+        u, _ = self.sunucu(sayfalar); b, i = tara.scan_url(u + "/"); return b, i, {x["no"]: x["durum"] for x in tara.karar(b, True, https=True)}
+    def test_bos_yasal_sayfa(self):
+        kabuk = lambda ic: "<html><body><nav>" + "Menü bağlantısı KVKK Aydınlatma Metni " * 60 + f"</nav><main>{ic}</main><footer>" + "Alt bilgi " * 200 + "</footer></body></html>"
+        ana = kabuk("<input type='email'><a href='/kvkk'>KVKK Aydınlatma Metni</a>" + "Merhaba. " * 60)
+        b, i, r = self.canli({"/": ana, "/kvkk": kabuk("<h1>KVKK</h1><p>Bu sayfanın içeriği admin panelinden eklenecek.</p>")})
+        self.assertEqual((r["2a"], r["7"], r["7a"]), ("EKSİK", "EKSİK", "EKSİK")); self.assertLess(i["sayfalar"][1]["icerik_uzunlugu"], 100); self.assertEqual(b.metinler, [])
+        _, _, r = self.canli({"/": ana, "/kvkk": kabuk("<h1>KVKK Aydınlatma Metni</h1>")}); self.assertEqual((r["2a"], r["7a"]), ("EKSİK", "EKSİK"))
+        _, _, r = self.canli({"/": ana, "/kvkk": kabuk("<h1>KVKK Aydınlatma Metni</h1>" + "Veri sorumlusu şirketimizdir. " * 60)}); self.assertEqual(r["2a"], "İZ VAR"); self.assertNotIn("7a", r)
+        # içerik JS ile çiziliyor veya PDF'te olabilir: kesin konuşma
+        for ic in ("", "<a href='/dosya/kvkk.pdf'>Metni indir</a>"):
+            with self.subTest(ic): _, _, r = self.canli({"/": ana, "/kvkk": kabuk(ic)}); self.assertEqual((r["2a"], r["7a"]), ("İNCELE", "İNCELE"))
+    def test_gezgin_once_yasal_sayfalar(self):
+        u, istek = self.sunucu({"/": "".join(f"<a href='/blog/kvkk-{i}'>kvkk</a>" for i in range(20)) + "<a href='/blog/seo-rehberi'>SEO rehberi</a><a href='/hakkimizda'>x</a><a href='/iletisim'>x</a><a href='/islem-rehberi'>x</a><a href='/gizlilik'>x</a>"})
+        tara.scan_url(u + "/"); self.assertEqual(set(istek[1:4]), {"/iletisim", "/islem-rehberi", "/gizlilik"}); self.assertEqual(istek[4], "/hakkimizda"); self.assertNotIn("/blog/seo-rehberi", istek)
+    def test_cloudflare(self):
+        b, _, r = self.canli({"/": "<main>" + "Merhaba. " * 60 + "</main><script src='https://static.cloudflareinsights.com/beacon.min.js'></script>"})
+        self.assertIn("Cloudflare Web Analytics", b.servis); self.assertEqual(r["2d"], "İNCELE"); self.assertNotIn("Cloudflare (CDN)", b.servis)
+        self.BASLIK = {"cf-ray": "8a1b-IST"}; b, _, r = self.canli({"/": "<main>Merhaba</main>"}); self.assertIn("Cloudflare (CDN)", b.servis)
+
+    BASLIK = {}
     def sunucu(self, sayfalar):
+        baslik = self.BASLIK
         istek = []
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a): pass
@@ -170,12 +238,12 @@ class T(unittest.TestCase):
                 istek.append(self.path); v = sayfalar.get(self.path)
                 if v is None: self.send_response(404); self.end_headers(); return
                 if isinstance(v, str) and v.startswith("->"): self.send_response(302); self.send_header("Location", v[2:]); self.end_headers(); return
-                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(v if isinstance(v, bytes) else v.encode("utf-8"))
+                self.send_response(200); self.send_header("Content-Type", "text/html"); [self.send_header(*x) for x in baslik.items()]; self.end_headers(); self.wfile.write(v if isinstance(v, bytes) else v.encode("utf-8"))
         s = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=s.serve_forever, daemon=True).start()
         self.addCleanup(s.server_close); self.addCleanup(s.shutdown); return f"http://127.0.0.1:{s.server_port}", istek
     def test_canli(self):
         u, _ = self.sunucu({"/": "<html><body><p>" + "Merhaba dünya. " * 50 + "</p><input type='email'><a href='/iletisim'>İletişim</a><script src='https://www.googletagmanager.com/x'></script></body></html>",
-                            "/iletisim": "<p>Örnek Ltd. Şti.</p><p>Gül Mah. Lale Sok. No: 5</p><p>+90 212 000 00 00</p>"})
+                            "/iletisim": "<p>Örnek Ltd. Şti.</p><p>Gül Mah. Lale Sok. No: 5</p><p>+90 212 345 06 07</p>"})
         b, info = tara.scan_url(u + "/"); r = {x["no"]: x["durum"] for x in tara.karar(b, True, https=info["https"])}
         self.assertEqual(len(info["sayfalar"]), 2); self.assertFalse(info["js_ile_ciziliyor_olabilir"])
         self.assertEqual((r["2a"], r["2d"], r["4"], r["1c"]), ("EKSİK", "EKSİK", "İNCELE", "EKSİK"))
